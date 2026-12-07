@@ -722,15 +722,13 @@ export function solveCube(cube: Cubie, deadlineMs: number): SolveResult | null {
 // ---------------------------------------------------------------------------
 // Driver: read cubes, solve them within one shared wall-clock budget,
 // write one answer per cube.
-// Input layouts handled (the kit's exact layout is not available here, so
-// every plausible one is covered):
-//   - $MAKEFUN_INPUT_DIR (default /input) holding cube.txt and/or *.in files
-//   - a single file passed as argv[2] (one cube per line, or one cube)
-//   - a bare 54-letter facelet string as argv[2]
-//   - stdin (a facelet string, or several, one per line)
-// Output: for every input cube, a move string (space-separated) written to
-//   $MAKEFUN_OUTPUT_DIR (default /output) under the input's stem + ".out",
-//   plus answer.txt holding all answers, plus the same on stdout.
+// Official contract (kit starter/main.ts, RULES.txt):
+//   - $MAKEFUN_INPUT_DIR (default /input) holds one subdirectory per
+//     instance id (i001..i010); each holds cube.txt (54-letter facelet).
+//   - $MAKEFUN_OUTPUT_DIR (default /output); write for each id
+//     <output>/<id>/solution.txt (UTF-8 move string), creating <output>/<id>/.
+// Fallbacks kept for local testing only: flat files in the input dir, a
+// single cube file / bare facelet as argv[2], or stdin.
 // Total budget: 55s from process start (the set cap is 60s).
 // ---------------------------------------------------------------------------
 import * as fs from "node:fs";
@@ -754,50 +752,52 @@ function readStdin(): string {
   }
 }
 
-// Collect (name, facelet) pairs from every plausible input source.
-function collectCubes(): Array<{ name: string; facelet: string }> {
-  const found: Array<{ name: string; facelet: string }> = [];
-  const seen = new Set<string>();
-  const addText = (name: string, text: string) => {
-    // every 54-letter run is one cube
-    const re = /[URFDLB]{54}/g;
-    let m: RegExpExecArray | null;
-    let k = 0;
-    while ((m = re.exec(text)) !== null) {
-      const key = name + "#" + k++;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const cube = faceletToCubie(m[0]);
-      if (cube) found.push({ name: key, facelet: m[0] });
+// Collect (id, facelet) pairs. Official layout first: subdirectories of the
+// input dir each holding cube.txt. Fall back to flat files / argv / stdin.
+function collectCubes(): Array<{ id: string; facelet: string }> {
+  const found: Array<{ id: string; facelet: string }> = [];
+  const dir = inputDir();
+  if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+    const entries = fs.readdirSync(dir).sort();
+    for (const id of entries) {
+      const cubeFile = path.join(dir, id, "cube.txt");
+      if (fs.existsSync(cubeFile) && fs.statSync(cubeFile).isFile()) {
+        const text = fs.readFileSync(cubeFile, "utf8");
+        const m = /[URFDLB]{54}/.exec(text);
+        if (m && faceletToCubie(m[0])) found.push({ id, facelet: m[0] });
+      }
     }
-  };
-  // 1. argv[2]: a file, a directory, or a bare facelet string
+    if (found.length > 0) return found;
+    // flat files directly in the input dir (local testing)
+    for (const f of entries) {
+      const p = path.join(dir, f);
+      if (fs.statSync(p).isFile()) {
+        const text = fs.readFileSync(p, "utf8");
+        const m = /[URFDLB]{54}/.exec(text);
+        if (m && faceletToCubie(m[0])) found.push({ id: f.replace(/\.[^.]+$/, ""), facelet: m[0] });
+      }
+    }
+    if (found.length > 0) return found;
+  }
+  // argv[2]: a bare facelet string or a file
   const arg = process.argv[2];
   if (arg) {
     if (/^[URFDLB]{54}$/.test(arg)) {
-      addText("cube", arg);
-    } else if (fs.existsSync(arg) && fs.statSync(arg).isDirectory()) {
-      for (const f of fs.readdirSync(arg)) {
-        const p = path.join(arg, f);
-        if (fs.statSync(p).isFile()) addText(f, fs.readFileSync(p, "utf8"));
-      }
-    } else if (fs.existsSync(arg)) {
-      addText(path.basename(arg), fs.readFileSync(arg, "utf8"));
+      found.push({ id: "cube", facelet: arg });
+      return found;
+    }
+    if (fs.existsSync(arg) && fs.statSync(arg).isFile()) {
+      const text = fs.readFileSync(arg, "utf8");
+      const m = /[URFDLB]{54}/.exec(text);
+      if (m && faceletToCubie(m[0])) found.push({ id: path.basename(arg).replace(/\.[^.]+$/, ""), facelet: m[0] });
+      return found;
     }
   }
-  // 2. input directory
-  const dir = inputDir();
-  if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
-    for (const f of fs.readdirSync(dir)) {
-      const p = path.join(dir, f);
-      if (fs.statSync(p).isFile()) {
-        try { addText(f, fs.readFileSync(p, "utf8")); } catch { /* ignore */ }
-      }
-    }
-  }
-  // 3. stdin (only if nothing found yet, to avoid blocking when run with a tty)
-  if (found.length === 0 && !process.stdin.isTTY) {
-    addText("stdin", readStdin());
+  // stdin (only if nothing found yet)
+  if (!process.stdin.isTTY) {
+    const text = readStdin();
+    const m = /[URFDLB]{54}/.exec(text);
+    if (m && faceletToCubie(m[0])) found.push({ id: "cube", facelet: m[0] });
   }
   return found;
 }
@@ -825,17 +825,13 @@ function main(): void {
       console.error(`cube ${i}: ${moves.length} moves (p1 ${res ? res.phase1 : -1} + p2 ${res ? res.phase2 : -1})`);
     }
   }
-  // write outputs
+  // write outputs: official contract <output>/<id>/solution.txt
   const outDir = outputDir();
-  try { fs.mkdirSync(outDir, { recursive: true }); } catch { /* ignore */ }
-  const outNames: string[] = [];
   for (let i = 0; i < n; i++) {
-    const stem = cubes[i].name.replace(/#\d+$/, "").replace(/\.[^.]+$/, "") || `cube${i}`;
-    const outFile = path.join(outDir, `${stem}.out`);
-    try { fs.writeFileSync(outFile, answers[i] + "\n", "utf8"); outNames.push(outFile); } catch { /* ignore */ }
+    const idDir = path.join(outDir, cubes[i].id);
+    try { fs.mkdirSync(idDir, { recursive: true }); } catch { /* ignore */ }
+    try { fs.writeFileSync(path.join(idDir, "solution.txt"), answers[i] + "\n", "utf8"); } catch { /* ignore */ }
   }
-  try { fs.writeFileSync(path.join(outDir, "answer.txt"), answers.join("\n") + "\n", "utf8"); } catch { /* ignore */ }
-  // also write beside the input when a single cube was given on the command line
   for (const line of answers) console.log(line);
 }
 
